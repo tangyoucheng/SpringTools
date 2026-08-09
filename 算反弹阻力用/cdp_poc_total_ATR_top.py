@@ -424,38 +424,76 @@ def _numba_compiled_composite_profile(
     return counts
 
 
+# ==================== 全局缓存（带日期校验） ====================
+_POC_CACHE = {}  # 键: "股票代码_周期类型_日期", 值: {"date": "2026-08-07", "value": 6.36}
+
 def run_single_grid_calculation(
     df_period, target_dates_pool, atr_multiplier, base_atr, period_type="60日"
 ):
-    """【大周期多日大筹码核心组件 - V6.3 实体-影线自适应分配完全体】
-    
-    1. 完美集成：对接 V6.3 Numba 实体-影线分配内核，彻底解决长周期大振幅下的筹码稀释假量问题。
-    2. 完美防守：保留交易所 0.01元 Tick 刚性报价对齐与网格上限 3000 阶自适应软收拢机制，确保性能。
-    3. 时空修正：基于物理时间轴绝对对齐，离当前越近，权重执行严格的指数/线性正向递增。
+    """
+    【V7.3 生产级稳定版】
+    修复：
+    1. 缓存增加日期维度，防止并行/乱序回测污染。
+    2. 日期排序改用 datetime 类型，确保最新日期在最后一行。
+    3. 防御性校验日期顺序，杜绝权重反向。
     """
     try:
         if df_period.empty or len(df_period) < 2:
             return None
 
-        # 1. 🚨【网格步长交易所对齐与空间自适应平滑】
+        # ========== 1. 提取股票代码 & 日期排序（安全加固） ==========
+        # 提取股票代码（用于缓存键）
+        if "股票代码" in df_period.columns:
+            stock_code = str(df_period["股票代码"].iloc[0])
+        elif "StockCode" in df_period.columns:
+            stock_code = str(df_period["StockCode"].iloc[0])
+        else:
+            stock_code = f"UNKNOWN_{id(df_period)}"
+        
+
+        # 日期过滤与排序（绝对安全）
+        df_sorted = df_period.copy()
+        df_sorted["date_str"] = df_sorted["date_str"].astype(str)
+        df_sorted["date_dt"] = pd.to_datetime(df_sorted["date_str"])   # 转换 datetime
+
+        df_filter = (
+            df_sorted[df_sorted["date_str"].isin(target_dates_pool)]
+            .sort_values("date_dt", ascending=True)   # 显式升序：最老在上，最新在下
+            .reset_index(drop=True)
+        )
+
+        if df_filter.empty:
+            return None
+
+        # 防御性校验：确保最后一行是最新日期
+        current_date = df_filter["date_str"].iloc[-1]
+        earliest_date = df_filter["date_str"].iloc[0]
+        if current_date < earliest_date:   # 理论上不会发生，但以防万一
+            raise RuntimeError(
+                f"🚨 日期顺序异常: earliest={earliest_date}, latest={current_date}"
+            )
+
+        # 更改后（强烈建议）：将股票、周期、日期三维一体化
+        cache_key = f"{stock_code}_{period_type}_{current_date}"
+
+        total_days = len(df_filter)
+
+        # ========== 2. 网格步长与边界计算 ==========
         bin_size = float(base_atr * atr_multiplier)
         bin_size = np.round(bin_size / 0.01) * 0.01
         if bin_size < 0.01:
             bin_size = 0.01
 
-        # 2. 提取长周期全局绝对物理价格边界
         global_high = float(df_period["High"].max())
         global_low = float(df_period["Low"].min())
 
         if global_high == global_low:
             return round(np.round((global_high + global_low) / 2.0 / 0.01) * 0.01, 2)
 
-        # 绝对零点整数倍网格对齐（预留 3倍 bin_size 缓冲）
         start_bin = np.floor((global_low - bin_size * 3) / bin_size) * bin_size
         end_bin = np.ceil((global_high + bin_size * 3) / bin_size) * bin_size
-
-        # 🚨【空间自适应软收拢机制 - 封杀高价股稀疏矩阵大爆炸】
         num_bins = int(np.round((end_bin - start_bin) / bin_size))
+
         while num_bins > 3000:
             bin_size *= 2.0
             start_bin = np.floor((global_low - bin_size * 3) / bin_size) * bin_size
@@ -465,34 +503,18 @@ def run_single_grid_calculation(
         if num_bins < 2:
             return round(np.round((global_high + global_low) / 2.0 / 0.01) * 0.01, 2)
 
-        # 稳定生成多日复合网格刻度
         bins = np.linspace(start_bin, end_bin, num_bins + 1)
 
-        # 3. 日期池高速过滤
-        df_sorted = df_period.copy()
-        df_sorted["date_str"] = df_sorted["date_str"].astype(str)
-        df_filter = (
-            df_sorted[df_sorted["date_str"].isin(target_dates_pool)]
-            .sort_values("date_str")
-            .reset_index(drop=True)
-        )
-
-        if df_filter.empty:
-            return None
-
-        total_days = len(df_filter)
-
-        # 4. 🚨【基于物理时间轴绝对对齐的时间衰减矩阵】
+        # ========== 3. 时间衰减权重 ==========
         if "120日" in period_type or "250日" in period_type:
             half_life = max(2.0, float(total_days) / 2.0)
             days_from_now = total_days - 1.0 - np.arange(total_days, dtype=np.float64)
             raw_weights = np.exp(-np.log(2) * days_from_now / half_life)
             base_weights = 0.2 + 0.8 * raw_weights
         else:
-            # 线性衰减严格正向递增
             base_weights = np.arange(1, total_days + 1, dtype=np.float64)
 
-        # 5. 🚨【C-Contiguous 显式内存序列化重组 - 喂饱 Numba 内核】
+        # ========== 4. 准备矩阵 & 调用 Numba 内核 ==========
         prices_matrix = np.ascontiguousarray(
             df_filter[["Open", "High", "Low", "Close"]].to_numpy().flatten(),
             dtype=np.float64,
@@ -502,7 +524,6 @@ def run_single_grid_calculation(
         )
         weights_matrix = np.ascontiguousarray(base_weights, dtype=np.float64)
 
-        # 🚨【核心修改点】：替换调用绝对寻址安全的 V6.3 实体-影线自适应分配大周期 JIT 内核
         combined_counts = _numba_compiled_composite_profile(
             prices_matrix,
             volumes_matrix,
@@ -512,28 +533,94 @@ def run_single_grid_calculation(
             num_bins,
         )
 
-        # 6. 执行直方图最高峰扫描
         if combined_counts.sum() == 0:
             return round(np.round((global_high + global_low) / 2.0 / 0.01) * 0.01, 2)
 
-        max_idx = np.argmax(combined_counts)
+        # ========== 5. 峰值检测 + 孤岛拒绝（方案二） ==========
+        window = 3
+        conv_weights = np.ones(2 * window + 1, dtype=np.float64)
+        smoothed_counts = np.convolve(combined_counts, conv_weights, mode='same')
+        max_idx = np.argmax(smoothed_counts)
 
-        # 边界安全性越界过筛
+        # 边界豁免：若峰值在边缘，直接保留
+        if max_idx >= window and max_idx < (len(combined_counts) - window):
+            left = max(0, max_idx - window)
+            right = min(len(combined_counts), max_idx + window + 1)
+            neighborhood_sum = np.sum(combined_counts[left:right])
+
+            if neighborhood_sum < combined_counts[max_idx] * 1.5:
+                # 寻找合格的次高峰
+                sorted_indices = np.argsort(smoothed_counts)[::-1]
+                found_idx = None
+                for idx in sorted_indices:
+                    if idx == max_idx:
+                        continue
+                    if idx >= window and idx < (len(combined_counts) - window):
+                        l2 = max(0, idx - window)
+                        r2 = min(len(combined_counts), idx + window + 1)
+                        n_sum2 = np.sum(combined_counts[l2:r2])
+                        if n_sum2 >= combined_counts[idx] * 1.5:
+                            found_idx = idx
+                            break
+                if found_idx is not None:
+                    max_idx = found_idx
+                else:
+                    # 极端情况：取平滑后次高（但必须不是边缘）
+                    for idx in sorted_indices:
+                        if idx != max_idx:
+                            max_idx = idx
+                            break
+
         if max_idx >= len(combined_counts) or (max_idx + 1) > num_bins:
             return round(np.round((global_high + global_low) / 2.0 / 0.01) * 0.01, 2)
 
-        # 🚨【显式采信真实切片边界】
         bins_edge_left = bins[max_idx]
         bins_edge_right = bins[max_idx + 1]
-        poc_price = (bins_edge_left + bins_edge_right) / 2.0
+        raw_poc = (bins_edge_left + bins_edge_right) / 2.0
 
-        # 出口规范强取整：对齐 A股 0.01元 刚性报价变动规范
-        final_compliant_price = np.round(poc_price / 0.01) * 0.01
+        # ========== 6. 时序惯性滤波（带日期校验） ==========
+        last_poc = None
+        cached = _POC_CACHE.get(cache_key)
 
+        if cached is not None:
+            cached_date = cached.get("date")
+            cached_value = cached.get("value")
+
+            # 严格日期校验：
+            # - 若缓存日期 < 当前日期 → 正常顺序回测，启用平滑
+            # - 若缓存日期 == 当前日期 → 重复运行，直接返回缓存值（幂等）
+            # - 若缓存日期 > 当前日期 → 乱序/未来数据，重置缓存
+            if cached_date < current_date:
+                last_poc = cached_value
+            elif cached_date == current_date:
+                # 同日重复计算，直接返回之前结果
+                return round(float(cached_value), 2)
+            else:
+                # 缓存日期 > 当前日期，视为无效，清空
+                _POC_CACHE.pop(cache_key, None)
+                last_poc = None
+
+        MAX_CHANGE_RATIO = 0.05  # 单日最大波动 ±5%
+        EMA_ALPHA = 0.3          # 新值权重 30%
+
+        if last_poc is not None:
+            upper = last_poc * (1 + MAX_CHANGE_RATIO)
+            lower = last_poc * (1 - MAX_CHANGE_RATIO)
+            if raw_poc > upper:
+                raw_poc = upper
+            elif raw_poc < lower:
+                raw_poc = lower
+            raw_poc = last_poc * (1 - EMA_ALPHA) + raw_poc * EMA_ALPHA
+
+        # 更新缓存（带上日期）
+        _POC_CACHE[cache_key] = {"date": current_date, "value": raw_poc}
+
+        # 最终对齐 0.01 元
+        final_compliant_price = np.round(raw_poc / 0.01) * 0.01
         return round(float(final_compliant_price), 2)
 
     except Exception as e:
-        print(f" 🚨 大周期组件 V6.3 运行异常: {e}")
+        print(f" 🚨 V7.3 运行异常: {e}")
         return None
         
 
@@ -577,6 +664,8 @@ def execute_all_period_pipeline(ticker_symbol, df_all_data, target_dates_pool, d
 
         # 执行筹码分布计算
         poc_matrix = {}
+        # 🌟【最完美的正确位置】：在进入网格循环之前，将上一只股票的缓存彻底清空！
+        _POC_CACHE.clear()  
         for key, atr_multiplier in ratios.items():
             if df_period_days == 1:
                 poc_matrix[key] = run_intraday_single_grid_atr_math_net_inflow(df_window, atr_multiplier, base_atr)
@@ -615,8 +704,8 @@ def execute_all_period_pipeline(ticker_symbol, df_all_data, target_dates_pool, d
                     macro_high = min(raw_high, final_poc + macro_atr_coef * base_atr * 0.90)
                     macro_low = max(raw_low, final_poc - macro_atr_coef * base_atr * 0.98)
                 else:
-                    macro_high = max(raw_high, final_poc + macro_atr_coef * base_atr)
-                    macro_low = min(raw_low, final_poc - macro_atr_coef * base_atr)
+                    macro_high = min(raw_high, final_poc + macro_atr_coef * base_atr)
+                    macro_low = max(raw_low, final_poc - macro_atr_coef * base_atr)
         else:
             macro_high = raw_high
             macro_low = raw_low
