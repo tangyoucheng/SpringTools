@@ -57,6 +57,8 @@ def export_cdp_to_excel(
         "低吸支撑(NL)",
         "高抛阻力(NH)",
         "追多边界(AH)",
+        "多空净偏值",
+        "多空净偏向百分比",
     ]
 
     # 2. 循环遍历数据池，将每一行存入二维列表中
@@ -83,6 +85,8 @@ def export_cdp_to_excel(
                 RoundingStyle.CEIL.apply(res["nl_poc"]),      # 直接进位
                 RoundingStyle.CEIL.apply(res["nh_poc"]),      # 直接进位
                 RoundingStyle.FLOOR.apply(res["ah_poc"]),     # 直接舍去
+                RoundingStyle.FLOOR.apply(res["net_bias"]),     # 直接舍去
+                RoundingStyle.FLOOR.apply(res["net_bias_ratio"]),     # 直接舍去
             ]
         )
 
