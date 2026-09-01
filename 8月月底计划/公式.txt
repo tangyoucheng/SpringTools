@@ -1,0 +1,4 @@
+=TEXT(NOW(),"yyyy年mm月")
+=TEXT(EDATE(SUBSTITUTE(SUBSTITUTE(E4,"年","-"),"月",""),1),"yyyy年mm月")
+
+=G4*$H$4
